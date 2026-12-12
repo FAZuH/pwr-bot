@@ -38,8 +38,6 @@ on:
         description: 'The release tag that was created'
         value: ${{ jobs.publish-changelog.outputs.tag }}
     secrets:
-      PRIVATE_TOKEN:
-        required: true
       DISCORD_RELEASE_WEBHOOK_URL:
         required: false
       CARGO_REGISTRY_TOKEN:
@@ -90,7 +88,7 @@ jobs:
         with:
           skip-commit: true
           skip-tag: true
-          github-token: ${{ secrets.PRIVATE_TOKEN }}
+          github-token: ${{ github.token }}
           config-file-path: ./.github/.config.cjs
           version-file: ./version.json
           preset: conventionalcommits
@@ -209,7 +207,7 @@ jobs:
         id: commit
         uses: TriPSs/conventional-changelog-action@v6
         with:
-          github-token: ${{ secrets.PRIVATE_TOKEN }}
+          github-token: ${{ github.token }}
           git-user-name: "faz-bot"
           git-user-email: "faz-bot@users.noreply.github.com"
           config-file-path: ./.github/.config.cjs
@@ -243,7 +241,7 @@ jobs:
           if [ -n "$TAG" ]; then
             git tag -f "$TAG"
           fi
-          # autopromote can merge main into release mid-run. Rebase so the branch
+          # main can be merged into release manually mid-run. Rebase so the branch
           # update is not rejected, and push branch and tag together so a tag can
           # never land without its commit. A merge landing after the fetch still
           # fails the run, loudly and without moving the tag.
