@@ -42,6 +42,10 @@ on:
         required: false
       CARGO_REGISTRY_TOKEN:
         required: false
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
 
 concurrency:
   group: release-job-${{ github.ref }}
@@ -56,7 +60,7 @@ jobs:
       tag: ${{ steps.changelog.outputs.tag }}
       skipped: ${{ steps.changelog.outputs.skipped }}
       changelog: ${{ steps.changelog.outputs.changelog }}
-      mode: ${{ steps.mode.outputs.mode }}
+      mode: ${{ steps.changelog.outputs.mode }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -67,34 +71,12 @@ jobs:
       - name: Fetch All Tags
         run: git fetch --tags --force origin '+refs/tags/*:refs/tags/*'
 
-      - name: Read changelog mode
-        id: mode
-        run: |
-          MODE=$(cat .github/changelog-mode 2>/dev/null || echo auto)
-          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-
-      - name: Set Up version.json
-        run: |
-          LATEST_TAG=$(git tag -l 'v*' --sort=-version:refname | head -1)
-          echo "{\"version\":\"${LATEST_TAG:-v0.0.0}\"}" > version.json
-
       - name: Install changelog dependencies
-        run: |
-          npm install --no-save --no-package-lock conventional-changelog-conventionalcommits@7.0.2
+        run: npm ci --prefix .github --no-audit --no-fund
 
       - name: Generate Changelog (dry run)
         id: changelog
-        uses: TriPSs/conventional-changelog-action@v6
-        with:
-          skip-commit: true
-          skip-tag: true
-          github-token: ${{ github.token }}
-          config-file-path: ./.github/.config.cjs
-          version-file: ./version.json
-          preset: conventionalcommits
-          skip-version-file: true
-          skip-git-pull: true
-          skip-on-empty: false
+        run: node .github/scripts/release-preview.cjs --github-output "$GITHUB_OUTPUT"
 
   patch-version:
     name: Patch Version
@@ -169,24 +151,43 @@ jobs:
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
       (needs.publish-crates.result == 'success' || needs.publish-crates.result == 'skipped')
     outputs:
-      tag: ${{ steps.commit.outputs.tag }}
-      changelog-body: ${{ steps.manual-body.outputs.body }}
+      tag: ${{ steps.changelog.outputs.tag }}
+      changelog-body: ${{ steps.changelog.outputs.changelog }}
     runs-on: ubuntu-latest
     steps:
+      # The pushes below land on release and main. On a protected main the
+      # ZuBot Jr app token bypasses the ruleset; without the APP_ID and
+      # APP_PRIVATE_KEY secrets this falls back to the workflow token.
+      - name: Check GitHub App credentials
+        id: app-creds
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub App token
+        id: app-token
+        if: ${{ steps.app-creds.outputs.configured == 'true' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: true
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - name: Fetch All Tags
         run: git fetch --tags --force origin '+refs/tags/*:refs/tags/*'
-
-      - name: Set Up version.json
-        run: |
-          LATEST_TAG=$(git tag -l 'v*' --sort=-version:refname | head -1)
-          echo "{\"version\":\"${LATEST_TAG:-v0.0.0}\"}" > version.json
 
       - name: Restore patched manifests
         env:
@@ -200,62 +201,46 @@ jobs:
           git add crates/*/Cargo.toml 2>/dev/null || true
 
       - name: Install changelog dependencies
-        run: |
-          npm install --no-save --no-package-lock conventional-changelog-conventionalcommits@7.0.2
+        run: npm ci --prefix .github --no-audit --no-fund
 
-      - name: Commit, Tag, Push
-        id: commit
-        uses: TriPSs/conventional-changelog-action@v6
-        with:
-          github-token: ${{ github.token }}
-          git-user-name: "faz-bot"
-          git-user-email: "faz-bot@users.noreply.github.com"
-          config-file-path: ./.github/.config.cjs
-          version-file: ./version.json
-          preset: conventionalcommits
-          skip-version-file: true
-          skip-git-pull: true
-          skip-on-empty: false
-          output-file: ${{ needs.changelog.outputs.mode == 'manual' && 'false' || 'CHANGELOG.md' }}
-          git-push: false
+      - name: Write release changelog
+        id: changelog
+        run: node .github/scripts/release-preview.cjs --write-changelog --github-output "$GITHUB_OUTPUT"
 
-      - name: Materialize [Unreleased] section
-        id: manual-body
-        if: needs.changelog.outputs.mode == 'manual'
+      - name: Check the release tag matches the preview
         run: |
-          BODY="$(node ./.github/scripts/materialize-unreleased.cjs CHANGELOG.md "${{ steps.commit.outputs.tag }}" "$(date -u +%Y-%m-%d)")"
-          git add CHANGELOG.md 2>/dev/null || true
-          {
-            echo "body<<EOF"
-            printf '%s\n' "$BODY"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.changelog.outputs.tag }}" != "${{ needs.changelog.outputs.tag }}" ]; then
+            echo "::error::Recomputed tag ${{ steps.changelog.outputs.tag }} does not match the previewed tag ${{ needs.changelog.outputs.tag }}: a commit or tag moved between jobs."
+            exit 1
+          fi
 
       - name: Clean stale artifacts and push release
         run: |
           git config user.name "faz-bot"
           git config user.email "faz-bot@users.noreply.github.com"
-          TAG="${{ steps.commit.outputs.tag }}"
+          TAG="${{ steps.changelog.outputs.tag }}"
           git rm --cached -rf --ignore-unmatch node_modules/ version.json
-          git commit --amend --no-edit
-          if [ -n "$TAG" ]; then
-            git tag -f "$TAG"
-          fi
+          git add CHANGELOG.md
+          git commit -m "chore(release): $TAG [skip ci]"
           # main can be merged into release manually mid-run. Rebase so the branch
           # update is not rejected, and push branch and tag together so a tag can
           # never land without its commit. A merge landing after the fetch still
           # fails the run, loudly and without moving the tag.
           git fetch origin release
           git rebase origin/release
+          if [ -n "$TAG" ]; then
+            git tag -f "$TAG"
+          fi
           git push --atomic origin release --tags
 
       - name: Sync version bump to main
         run: |
           git config user.name "faz-bot"
           git config user.email "faz-bot@users.noreply.github.com"
+          git fetch origin release
           git fetch origin main
           git checkout -B main origin/main
-          git merge release --no-edit -m "chore(release): sync version bump to main [skip ci]"
+          git merge origin/release --no-edit -m "chore(release): sync version bump to main [skip ci]"
           git push origin main
 
   release-github:
