@@ -1,0 +1,78 @@
+name: Release Prepare
+
+# Read-only first half of a release: who may run it, whether the previous
+# release reached main, and the next tag with its changelog.
+
+on:
+  workflow_call:
+    inputs:
+      bump:
+        description: 'Version bump: patch, minor or major'
+        required: true
+        type: string
+    outputs:
+      tag:
+        description: 'The next release tag'
+        value: ${{ jobs.changelog.outputs.tag }}
+      skipped:
+        description: 'true when there is nothing to release'
+        value: ${{ jobs.changelog.outputs.skipped }}
+      changelog:
+        description: 'The release notes'
+        value: ${{ jobs.changelog.outputs.changelog }}
+
+jobs:
+  changelog:
+    name: Generate Changelog
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.changelog.outputs.tag }}
+      skipped: ${{ steps.changelog.outputs.skipped }}
+      changelog: ${{ steps.changelog.outputs.changelog }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check the release actor
+        uses: ./.github/actions/release-actor
+
+      - name: Fetch All Tags
+        run: git fetch --tags --force origin '+refs/tags/*:refs/tags/*'
+
+      # A release tag that is not reachable from main means its release PR is
+      # still open or was squashed: releasing again would rebuild the same
+      # version and repeat changelog entries. Refuse with a clear error.
+      - name: Check the previous release is on main
+        run: |
+          last=$(git tag -l 'v*' --sort=-version:refname | head -n 1)
+          if [ -n "$last" ] && ! git merge-base --is-ancestor "$last" HEAD; then
+            echo "::error::$last is not reachable from main: its release PR is still open or was merged without a merge commit. Merge it with a merge commit before releasing again."
+            exit 1
+          fi
+
+      - name: Install changelog dependencies
+        run: npm ci --prefix .github --no-audit --no-fund
+
+      - name: Generate Changelog (dry run)
+        id: changelog
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          case "$BUMP" in
+            patch|minor|major) ;;
+            *) echo "::error::bump must be patch, minor or major, got '$BUMP'"; exit 1 ;;
+          esac
+          node .github/scripts/release-preview.cjs --bump "$BUMP" --github-output "$GITHUB_OUTPUT"
+
+      # The release commit rewrites the listed version files after registries
+      # were published to; a broken list has to fail here instead. The checkout
+      # is thrown away.
+      - name: Check version files
+        if: ${{ steps.changelog.outputs.skipped != 'true' }}
+        env:
+          TAG: ${{ steps.changelog.outputs.tag }}
+        run: node .github/scripts/version-files.cjs --write --version "$TAG"

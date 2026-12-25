@@ -45,13 +45,13 @@ docs, style, chore, refactor, test, build, ci
 ```
 
 The exclusion is intentional. These commits appear often, and including
-them hides the user-facing entries. They still count toward the version
-bump (see below).
+them hides the user-facing entries.
 
 ## Bump control
 
-The bump type comes from the commit subject. It is independent of changelog
-visibility:
+A manual release dispatch picks the bump (`patch`, `minor` or `major`), and
+the release uses that input. A local preview without `--bump` derives the
+bump from the commit subject:
 
 | Subject | Bump |
 |---------|------|
@@ -59,8 +59,8 @@ visibility:
 | `chore!(minor): ...` | minor |
 | anything else | patch |
 
-Example: `chore!(major): drop the legacy config format` bumps the version
-to the next major but creates no entry.
+Example: `chore!(major): drop the legacy config format` previews the next
+major version but creates no entry.
 
 A visible commit can also declare a breaking change. Add `!` after the type,
 or add a `BREAKING CHANGE:` footer to the body. The changelog then shows the
@@ -78,14 +78,15 @@ Each project chooses how its CHANGELOG.md is maintained. Create a
 `auto` or `manual`. A missing file means `auto`.
 
 **auto** (default) — the release workflow regenerates CHANGELOG.md from the
-commits and commits it to the release branch.
+commits and includes it in the release commit it brings back to main by PR.
 
 **manual** — the release workflow does NOT generate CHANGELOG.md. On
-release, the CI renames the topmost `## [Unreleased]` section to
-`## <version> (<date>)` and commits the change. The GitHub release body and
-the Discord embed read the renamed section. Version bumping and tag creation
-still happen automatically. The preview script materializes the same
-section, so you can check the release body before releasing.
+release, it renames the topmost `## [Unreleased]` section to
+`## <version> (<date>)` and includes the change in the release commit. The
+GitHub release body and the Discord embed read the renamed section. The bump
+is the one chosen at dispatch and the tag is created in the same run. The
+preview script materializes the same section, so you can check the release
+body before releasing.
 
 If the topmost section is not `## [Unreleased]` (or the file has none), the
 tooling inserts one before materializing it. The inserted section is then
@@ -98,7 +99,8 @@ The file is project-local. `sync.sh` never ships it, and never pulls it.
 
 ## Previewing the next release
 
-No bot comments on pull requests. Run the preview script instead:
+The release tooling posts no preview comment on pull requests. Run the
+preview script instead:
 
 ```sh
 npm ci --prefix .github   # once: installs the pinned dependencies
@@ -132,4 +134,4 @@ mode the body is the `[Unreleased]` section renamed to
 | GitHub release body | generated changelog | renamed `[Unreleased]` section (version + date) |
 | Discord embed | generated changelog | renamed `[Unreleased]` section (version + date) |
 | Preview | `release-preview.cjs` output | `release-preview.cjs` materialized body |
-| Version bump and tag | automatic | automatic |
+| Version bump and tag | dispatch bump input, automatic tag | dispatch bump input, automatic tag |

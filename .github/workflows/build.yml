@@ -3,6 +3,11 @@ name: Build
 on:
   workflow_call:
     inputs:
+      binary-name:
+        description: 'Binary name, passed by _release.yml'
+        required: false
+        type: string
+        default: ''
       cargo-build-args:
         description: 'Arguments to pass to cargo build'
         required: false
@@ -63,6 +68,7 @@ jobs:
             Cargo.toml
             Cargo.lock
             crates/**/Cargo.toml
+            crates/**/Cargo.lock
           fail-on-cache-miss: false
         continue-on-error: true
 
@@ -100,6 +106,7 @@ jobs:
           fetch-depth: 1
 
       - name: Restore patched manifests
+        id: download-cargo
         uses: actions/cache/restore@v4
         with:
           key: release-manifests-${{ github.run_id }}-${{ github.run_attempt }}
@@ -107,8 +114,15 @@ jobs:
             Cargo.toml
             Cargo.lock
             crates/**/Cargo.toml
+            crates/**/Cargo.lock
           fail-on-cache-miss: false
         continue-on-error: true
+
+      - name: Verify Patched Cargo.toml
+        if: inputs.require-patched-cargo && steps.download-cargo.outputs.cache-hit != 'true'
+        run: |
+          echo "::error::Patched Cargo.toml is required but was not found. Use \"Re-run all jobs\"."
+          exit 1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -125,9 +139,11 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Save Docker Image
+        if: inputs.release
         run: docker save pwr-bot:build -o /tmp/docker-image.tar
 
       - name: Upload Docker Image Artifact
+        if: inputs.release
         uses: actions/upload-artifact@v4
         with:
           name: docker-image
