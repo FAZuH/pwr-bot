@@ -1,0 +1,260 @@
+name: Release Publish
+
+# Last half of a release, run once CI, the builds and the registry publishes
+# succeeded: release commit, tag, GitHub release and the PR back to main.
+# The job declares no permissions: the calling job grants them.
+
+on:
+  workflow_call:
+    inputs:
+      bump:
+        description: 'Version bump: patch, minor or major'
+        required: true
+        type: string
+      tag:
+        description: 'The tag computed by _release-prepare.yml'
+        required: true
+        type: string
+      release-name:
+        description: 'Display name for the release (defaults to the repository name)'
+        required: false
+        type: string
+        default: ''
+      manifests-b64:
+        description: 'Patched Cargo manifests, the manifests_b64 output of patch-version.yml'
+        required: false
+        type: string
+        default: ''
+      patched-artifact:
+        description: 'Artifact holding the patched manifests'
+        required: false
+        type: string
+        default: ''
+      asset-pattern:
+        description: 'Glob selecting the build artifacts to attach to the GitHub release'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      tag:
+        description: 'The release tag that was created'
+        value: ${{ jobs.publish.outputs.tag }}
+    secrets:
+      DISCORD_RELEASE_WEBHOOK_URL:
+        required: false
+      PRE_PUBLISH_TOKEN:
+        required: false
+
+jobs:
+  publish:
+    name: Publish Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.changelog.outputs.tag }}
+    env:
+      TAG: ${{ inputs.tag }}
+      BRANCH: chore/release-${{ inputs.tag }}
+    steps:
+      # The tag, the PR branch and the PR all use the workflow token:
+      # the PR is opened by github-actions[bot] and its CI runs wait for a
+      # maintainer to press "Approve workflows to run".
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: true
+
+      - name: Check the release actor
+        uses: ./.github/actions/release-actor
+
+      - name: Detect pre-publish hook
+        id: pre_publish
+        run: |
+          if [ -f .github/actions/pre-publish/action.yml ] || [ -f .github/actions/pre-publish/action.yaml ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch All Tags
+        run: git fetch --tags --force origin '+refs/tags/*:refs/tags/*'
+
+      - name: Restore patched manifests
+        if: ${{ inputs.manifests-b64 != '' }}
+        env:
+          MANIFESTS_B64: ${{ inputs.manifests-b64 }}
+        run: printf '%s' "$MANIFESTS_B64" | base64 -d | tar xzf -
+
+      - name: Download patched files
+        if: ${{ inputs.patched-artifact != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.patched-artifact }}
+          path: .
+
+      # The checkout was clean, so every modified tracked file is a patch.
+      - name: Stage patched files
+        run: |
+          git add -u
+
+      - name: Download release assets
+        if: ${{ inputs.asset-pattern != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: ${{ inputs.asset-pattern }}
+
+      # Copy every downloaded binary artifact into one folder. Supports any
+      # number of binaries.
+      - name: Prepare release assets
+        if: ${{ inputs.asset-pattern != '' }}
+        env:
+          PATTERN: ${{ inputs.asset-pattern }}
+        run: |
+          mkdir -p release-assets
+          if [ -d artifacts ]; then
+            find artifacts -mindepth 2 -maxdepth 2 -type f -exec cp {} release-assets/ \;
+          fi
+          if [ -z "$(ls -A release-assets)" ]; then
+            echo "::error::No artifacts to release. Expected pattern '$PATTERN': the build job must upload an artifact, and upload-artifact resolves paths against the workspace root, not defaults.run.working-directory."
+            exit 1
+          fi
+          # upload-artifact does not keep permissions, so every copy arrives 0644.
+          chmod +x release-assets/*
+
+      - name: Install changelog dependencies
+        run: npm ci --prefix .github --no-audit --no-fund
+
+      - name: Write release changelog
+        id: changelog
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: node .github/scripts/release-preview.cjs --write-changelog --bump "$BUMP" --github-output "$GITHUB_OUTPUT"
+
+      - name: Check the release tag matches the preview
+        run: |
+          if [ "${{ steps.changelog.outputs.tag }}" != "${{ inputs.tag }}" ]; then
+            echo "::error::Recomputed tag ${{ steps.changelog.outputs.tag }} does not match the previewed tag ${{ inputs.tag }}: a commit or tag moved between jobs."
+            exit 1
+          fi
+
+      - name: Update version files
+        run: node .github/scripts/version-files.cjs --write --version "$TAG" --paths-output "$RUNNER_TEMP/version-files.txt"
+
+      - name: Commit and tag the release
+        id: commit
+        run: |
+          git config user.name "faz-bot"
+          git config user.email "mail@fazuh.com"
+          # Stamp the tag into manifest.json so the plugin marketplace, which
+          # reads the manifest rather than the tag, stops advertising the
+          # previous release. Only plugin repos have a manifest.
+          if [ -f manifest.json ]; then
+            node -e '
+              const fs = require("fs")
+              const p = "manifest.json"
+              const m = JSON.parse(fs.readFileSync(p, "utf8"))
+              const v = process.argv[1].replace(/^v/, "")
+              if (m.version !== v) {
+                m.version = v
+                fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n")
+              }
+            ' "$TAG"
+            git add manifest.json
+          fi
+          git rm --cached -rf --ignore-unmatch node_modules/ version.json
+          git add CHANGELOG.md
+          if [ -s "$RUNNER_TEMP/version-files.txt" ]; then while IFS= read -r f; do git add -- "$f"; done < "$RUNNER_TEMP/version-files.txt"; fi
+          git commit -m "chore(release): $TAG"
+          git tag -f "$TAG"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::tag $TAG already exists on origin"
+            exit 1
+          fi
+          echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run pre-publish hook
+        if: ${{ steps.pre_publish.outputs.enabled == 'true' }}
+        uses: ./.github/actions/pre-publish
+        with:
+          tag: ${{ env.TAG }}
+        env:
+          PRE_PUBLISH_TOKEN: ${{ secrets.PRE_PUBLISH_TOKEN }}
+        timeout-minutes: 60
+
+      - name: Push release tag
+        run: |
+          # Push only this tag: the branch reaches main through the PR below.
+          git push origin "refs/tags/$TAG"
+
+      - name: Create GitHub Release
+        id: release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.changelog.outputs.tag }}
+          body: ${{ steps.changelog.outputs.changelog }}
+          files: ${{ inputs.asset-pattern != '' && 'release-assets/*' || '' }}
+
+      # The release is public once the tag is pushed. Neither step below may
+      # fail the run: a failed run would skip the jobs after the release (the
+      # image push), and a re-run would stop at the guard on the pushed tag.
+      - name: Open the release PR back to main
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if ! git push origin "HEAD:refs/heads/$BRANCH"; then
+            echo "::warning::Release $TAG is published, but $BRANCH was not pushed. Open the release PR back to main by hand, from the tag if the branch is missing."
+            exit 1
+          fi
+          body=$(mktemp)
+          cat > "$body" <<EOF
+          Brings the release commit for $TAG back to main: CHANGELOG.md, the manifest versions and the version files.
+
+          Merge with a merge commit (do not squash or rebase): the next release requires $TAG to be reachable from main.
+          EOF
+          if ! gh pr create --repo "$REPO" --base main --head "$BRANCH" --title "chore(release): $TAG" --body-file "$body"; then
+            echo "::warning::Release $TAG is published, but the PR from $BRANCH back to main was not opened (check that 'Allow GitHub Actions to create and approve pull requests' is on). Open it by hand."
+            rm -f "$body"
+            exit 1
+          fi
+          rm -f "$body"
+
+      - name: Prepare Discord post
+        id: discord
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
+          BODY: ${{ steps.changelog.outputs.changelog }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          # Discord rejects an embed description over 4096 characters, and a
+          # real changelog is longer than that.
+          description="$BODY"
+          if [ "${#description}" -gt 4095 ]; then
+            description="${description:0:4095}…"
+          fi
+          delimiter="DISCORD_DESCRIPTION_$RANDOM"
+          {
+            echo "description<<$delimiter"
+            printf '%s\n' "$description"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post Release on Discord
+        if: ${{ steps.discord.outputs.enabled == 'true' }}
+        continue-on-error: true
+        uses: tsickert/discord-webhook@v6.0.0
+        with:
+          webhook-url: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
+          embed-color: "9498256"
+          embed-title: "${{ inputs.release-name || github.event.repository.name }} ${{ inputs.tag }}"
+          embed-description: ${{ steps.discord.outputs.description }}
+          embed-url: ${{ steps.release.outputs.url }}
+          embed-timestamp: ${{ steps.commit.outputs.timestamp }}

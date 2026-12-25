@@ -17,11 +17,14 @@ on:
       version:
         description: 'The version that was patched'
         value: ${{ jobs.patch.outputs.version }}
+      version_number:
+        description: 'The patched version without its leading v'
+        value: ${{ jobs.patch.outputs.version_number }}
       packages:
         description: 'Space-separated list of package names to publish'
         value: ${{ jobs.patch.outputs.packages }}
       manifests_b64:
-        description: 'Base64 gzip tar of the patched manifests (Cargo.toml, Cargo.lock, crates/**/Cargo.toml)'
+        description: 'Base64 gzip tar of the patched manifests (Cargo.toml, Cargo.lock, crates/**/Cargo.toml, crates/**/Cargo.lock)'
         value: ${{ jobs.patch.outputs.manifests_b64 }}
 
 jobs:
@@ -30,6 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.set-version.outputs.version }}
+      version_number: ${{ steps.set-version.outputs.version_number }}
       packages: ${{ steps.workspace.outputs.packages }}
       manifests_b64: ${{ steps.encode-manifests.outputs.manifests_b64 }}
     steps:
@@ -54,13 +58,14 @@ jobs:
               VERSION=$(grep '^version = ' Cargo.toml | head -n1 | sed 's/version = "\(.*\)"/\1/')
             fi
           fi
+          VERSION_NUMBER="${VERSION#v}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_number=$VERSION_NUMBER" >> "$GITHUB_OUTPUT"
           echo "Patching version: $VERSION"
 
       - name: Patch root Cargo.toml
         run: |
-          VERSION=${{ steps.set-version.outputs.version }}
-          VERSION=${VERSION#v}
+          VERSION=${{ steps.set-version.outputs.version_number }}
           sed -i "0,/^version = \".*\"/{s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.toml
 
       - name: Patch workspace members
@@ -80,8 +85,7 @@ jobs:
             exit 0
           fi
 
-          VERSION=${{ steps.set-version.outputs.version }}
-          VERSION=${VERSION#v}
+          VERSION=${{ steps.set-version.outputs.version_number }}
 
           # Find workspace member directories (convention: listed under crates/)
           MEMBERS=$(find crates -maxdepth 2 -name Cargo.toml -exec dirname {} \; | sed 's|^crates/||' | sort -u)
@@ -198,17 +202,147 @@ jobs:
             echo "  $PKG: $MEMVER ✓"
           done
 
+      - name: Patch nested workspaces
+        run: |
+          if [[ "${{ inputs.publish-crates }}" != "true" ]]; then
+            echo "Crates are not published — skipping nested workspace version bumps"
+            exit 0
+          fi
+
+          TAGS=$(git tag -l 'v*' --sort=-version:refname)
+          TAG_COUNT=$(echo "$TAGS" | grep -c . || true)
+          if [ "$TAG_COUNT" -lt 1 ]; then
+            PREV_TAG=""
+            echo "No previous tag found — bumping all nested workspaces"
+          else
+            PREV_TAG=$(echo "$TAGS" | head -1)
+          fi
+
+          while IFS= read -r manifest; do
+            dir=$(dirname "$manifest")
+            if ! grep -q '^\[workspace\]' "$manifest" && [ ! -f "$dir/Cargo.lock" ]; then
+              continue
+            fi
+
+            if [ -n "$PREV_TAG" ]; then
+              if ! git diff --name-only "$PREV_TAG"..HEAD -- "$dir/" | grep -q .; then
+                echo "  $manifest: unchanged since $PREV_TAG — skipping version bump"
+                continue
+              fi
+            fi
+
+            CURRENT=$(grep '^version = ' "$manifest" | head -n1 | sed 's/version = "\(.*\)"/\1/')
+            if [ -z "$CURRENT" ]; then
+              echo "  $manifest: no explicit version — skipping"
+              continue
+            fi
+
+            BUMP="patch"
+            if [ -n "$PREV_TAG" ]; then
+              while IFS= read -r commit; do
+                if echo "$commit" | grep -q '^chore!(major)'; then
+                  BUMP="major"; break
+                elif echo "$commit" | grep -q '^chore!(minor)'; then
+                  BUMP="minor"
+                fi
+              done < <(git log "$PREV_TAG..HEAD" --no-merges --format="%s" -- "$dir/")
+            fi
+
+            MAJOR=$(echo "$CURRENT" | cut -d. -f1)
+            MINOR=$(echo "$CURRENT" | cut -d. -f2)
+            PATCH=$(echo "$CURRENT" | cut -d. -f3)
+            case "$BUMP" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              patch) PATCH=$((PATCH + 1)) ;;
+            esac
+            NESTED_VERSION="$MAJOR.$MINOR.$PATCH"
+
+            echo "  $manifest: $CURRENT -> $NESTED_VERSION ($BUMP)"
+            sed -i "0,/^version = \".*\"/{s/^version = \".*\"/version = \"$NESTED_VERSION\"/}" "$manifest"
+          done < <(find crates -mindepth 3 -maxdepth 3 -name Cargo.toml 2>/dev/null | sort)
+
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Regenerate Cargo.lock
-        run: cargo generate-lockfile
+      - name: Update Cargo.lock files
+        run: |
+          SNAPSHOT_DIR=$(mktemp -d)
+          trap 'rm -rf "$SNAPSHOT_DIR"' EXIT
+
+          # Runs even when no manifest version changed: a skipped nested bump
+          # can still leave its lockfile pointing at a path dependency whose
+          # version moved with the root workspace, so every workspace is
+          # reconciled under the guard.
+          #
+          # Every package defined by our manifests; any other lockfile change is
+          # an external dependency re-resolution and fails the guard.
+          ALLOW=""
+          add_allow() {
+            local manifest="$1" name
+            name=$(grep '^name = ' "$manifest" | head -n1 | sed 's/name = "\(.*\)"/\1/')
+            if [ -n "$name" ] && ! echo ",$ALLOW," | grep -q ",$name,"; then
+              ALLOW="${ALLOW:+$ALLOW,}$name"
+            fi
+          }
+          add_allow Cargo.toml
+          while IFS= read -r manifest; do
+            add_allow "$manifest"
+          done < <(find crates -name Cargo.toml 2>/dev/null | sort)
+          echo "Allowed packages: $ALLOW"
+
+          # Workspace roots: the root manifest plus nested roots under crates/*/*.
+          WORKSPACES=(Cargo.toml)
+          while IFS= read -r manifest; do
+            if grep -q '^\[workspace\]' "$manifest" || [ -f "$(dirname "$manifest")/Cargo.lock" ]; then
+              WORKSPACES+=("$manifest")
+            fi
+          done < <(find crates -mindepth 3 -maxdepth 3 -name Cargo.toml 2>/dev/null | sort)
+
+          # Snapshot every lockfile before any cargo command can rewrite it.
+          i=0
+          for manifest in "${WORKSPACES[@]}"; do
+            lock="$(dirname "$manifest")/Cargo.lock"
+            if [ -f "$lock" ]; then
+              cp "$lock" "$SNAPSHOT_DIR/$i.lock"
+            fi
+            i=$((i + 1))
+          done
+
+          i=0
+          for manifest in "${WORKSPACES[@]}"; do
+            lock="$(dirname "$manifest")/Cargo.lock"
+            before="$SNAPSHOT_DIR/$i.lock"
+            i=$((i + 1))
+            if [ ! -f "$before" ]; then
+              echo "No Cargo.lock for $manifest — skipping"
+              continue
+            fi
+
+            echo "Updating $lock"
+            cargo update --workspace --manifest-path "$manifest"
+            cargo metadata --format-version 1 --manifest-path "$manifest" >/dev/null
+            node .github/scripts/cargo-lock-guard.cjs assert --before "$before" --after "$lock" --allow "$ALLOW"
+
+            if ! cargo metadata --format-version 1 --manifest-path "$manifest" --locked >/dev/null 2>&1; then
+              echo "Lockfile $lock is stale — reconciling workspace members"
+              cargo update --workspace --manifest-path "$manifest"
+              cargo metadata --format-version 1 --manifest-path "$manifest" >/dev/null
+              node .github/scripts/cargo-lock-guard.cjs assert --before "$before" --after "$lock" --allow "$ALLOW"
+              cargo metadata --format-version 1 --manifest-path "$manifest" --locked >/dev/null
+            fi
+            echo "Cargo.lock is consistent: $lock"
+          done
 
       - name: Encode patched manifests
         id: encode-manifests
         run: |
-          find crates -name Cargo.toml 2>/dev/null | sort > /tmp/member-tomls.txt
-          tar czf /tmp/patched-manifests.tar.gz Cargo.toml Cargo.lock --files-from /tmp/member-tomls.txt
+          {
+            echo Cargo.toml
+            echo Cargo.lock
+            find crates \( -name Cargo.toml -o -name Cargo.lock \) 2>/dev/null || true
+          } | sort -u > /tmp/patched-manifests.txt
+          tar czf /tmp/patched-manifests.tar.gz --files-from /tmp/patched-manifests.txt
           B64=$(base64 -w0 /tmp/patched-manifests.tar.gz)
           echo "manifests_b64=$B64" >> "$GITHUB_OUTPUT"
           echo "Encoded $(wc -c < /tmp/patched-manifests.tar.gz) bytes gzipped (${#B64} chars b64)"
@@ -221,3 +355,4 @@ jobs:
             Cargo.toml
             Cargo.lock
             crates/**/Cargo.toml
+            crates/**/Cargo.lock

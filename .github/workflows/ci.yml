@@ -1,0 +1,12 @@
+name: CI
+
+# Called by the release workflow only. Pull requests run pull-request.yml
+# directly, so the same checks never run twice.
+
+on:
+  workflow_call:
+
+jobs:
+  checks:
+    name: PR Checks
+    uses: ./.github/workflows/pull-request.yml

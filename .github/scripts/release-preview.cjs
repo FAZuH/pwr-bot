@@ -132,13 +132,18 @@ async function preview(opts = {}) {
 }
 
 function writeGithubOutput(file, result) {
+  // A changelog line equal to the delimiter would end the heredoc early and
+  // let the rest of the notes be parsed as outputs. Keep the delimiter unique
+  // per write and absent from the body.
+  let delimiter = `EOF_${process.pid}_${Date.now()}`;
+  while (result.changelog.includes(delimiter)) delimiter += "_";
   const lines = [
     `tag=${result.tag}`,
     `skipped=${result.skipped}`,
     `mode=${result.mode}`,
-    "changelog<<EOF",
+    `changelog<<${delimiter}`,
     result.changelog,
-    "EOF",
+    delimiter,
     "",
   ];
   fs.appendFileSync(file, lines.join("\n"));

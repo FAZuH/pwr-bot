@@ -114,6 +114,7 @@ jobs:
             Cargo.toml
             Cargo.lock
             crates/**/Cargo.toml
+            crates/**/Cargo.lock
           fail-on-cache-miss: false
         continue-on-error: true
 

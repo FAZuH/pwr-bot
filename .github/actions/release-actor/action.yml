@@ -1,0 +1,17 @@
+name: Check release actor
+description: Fail unless an allowed login dispatched or re-ran the release
+
+runs:
+  using: composite
+  steps:
+    - name: Check the triggering actor
+      shell: bash
+      env:
+        ACTOR: ${{ github.triggering_actor }}
+        # Only these GitHub logins may dispatch or re-run a release (space-separated).
+        RELEASE_ACTORS: FAZuH
+      run: |
+        case " ${RELEASE_ACTORS} " in
+          *" ${ACTOR} "*) echo "Release triggered by ${ACTOR}" ;;
+          *) echo "::error::Release is restricted to: ${RELEASE_ACTORS} (triggering actor: ${ACTOR}). Only an allowed maintainer can run or re-run it."; exit 1 ;;
+        esac
