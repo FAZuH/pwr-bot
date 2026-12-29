@@ -58,10 +58,24 @@ it from their own accounts: they use FAZuH's `gh` login, so the actor check
 cannot stop an agent acting as FAZuH.
 
 After the run, open the release PR. It is opened by `github-actions[bot]`, so
-its CI runs wait in an approval-required state: press
-**Approve workflows to run**, wait for the checks, then merge it with a
-merge commit. A squash or rebase leaves the tagged commit out of `main`, and the
-next release refuses to start while the latest tag is not reachable from `main`.
+GitHub holds its `pull_request` CI run in `action_required` (runs for PRs
+created with `GITHUB_TOKEN` wait for a write-access user to approve). Find
+the run and approve it:
+
+```sh
+gh run list --repo <owner>/<repo> --branch chore/release-vX.Y.Z --event pull_request --status action_required --json databaseId
+gh api --method POST repos/<owner>/<repo>/actions/runs/<run-id>/approve
+```
+
+`gh run approve` does not exist; pressing **Approve workflows to run** on the
+PR is the UI equivalent. Wait for the checks, then approve the PR and merge
+it with a merge commit. A squash or rebase leaves the tagged commit out of
+`main`, and the next release refuses to start while the latest tag is not
+reachable from `main`.
+
+Agent Board creates one review task per PR commit; if the release PR (opened
+by `github-actions[bot]`) has no `review` task, create one by hand in channel
+`review` before merging with a merge commit.
 
 `release-preview.cjs` without `--bump` uses `.github/.config.cjs` `whatBump`
 instead: a `chore!(minor)` commit makes a minor release, `chore!(major)` a
@@ -72,7 +86,9 @@ major one, and everything else is a patch. The preview script is documented in
 
 - Settings -> Actions -> General -> **Allow GitHub Actions to create and
   approve pull requests** on (`can_approve_pull_request_reviews: true`).
-  Without it the release is published but the PR is not opened.
+  Without it the release is published but the PR is not opened. This lets the
+  workflow open the PR; it does not start its CI. Approve the `action_required`
+  run as above.
 
   ```sh
   printf '%s' '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}' \
