@@ -8,7 +8,9 @@ anything.
 The repository needs `.github/workflows/ci.yml` declaring `on: workflow_call`;
 the release runs it first, with a read-only token and no secrets. In Rust,
 Python and TypeScript projects the shipped `ci.yml` calls `pull-request.yml`,
-so that file declares `workflow_call` too.
+so that file declares `workflow_call` too. The shipped `ci-scheduled.yml`
+calls `ci.yml` every hour on `main` when there is a new commit; pushes and
+pull requests do not run CI. Run `./dev.sh ci` locally to match CI.
 
 ## Order
 
@@ -57,10 +59,10 @@ currently `FAZuH`) may dispatch or re-run the workflow. Agents never dispatch
 it from their own accounts: they use FAZuH's `gh` login, so the actor check
 cannot stop an agent acting as FAZuH.
 
-After the run, open the release PR. It is opened by `github-actions[bot]`, so
-GitHub holds its `pull_request` CI run in `action_required` (runs for PRs
-created with `GITHUB_TOKEN` wait for a write-access user to approve). Find
-the run and approve it:
+After the run, open the release PR. It is opened by `github-actions[bot]`.
+If a repository still runs CI on `pull_request`, GitHub holds that run in
+`action_required` (runs for PRs created with `GITHUB_TOKEN` wait for a
+write-access user to approve). Find the run and approve it:
 
 ```sh
 gh run list --repo <owner>/<repo> --branch chore/release-vX.Y.Z --event pull_request --status action_required --json databaseId
@@ -87,8 +89,8 @@ major one, and everything else is a patch. The preview script is documented in
 - Settings -> Actions -> General -> **Allow GitHub Actions to create and
   approve pull requests** on (`can_approve_pull_request_reviews: true`).
   Without it the release is published but the PR is not opened. This lets the
-  workflow open the PR; it does not start its CI. Approve the `action_required`
-  run as above.
+  workflow open the PR; it does not start its CI. If a repository still runs
+  CI on `pull_request`, approve the `action_required` run as above.
 
   ```sh
   printf '%s' '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}' \

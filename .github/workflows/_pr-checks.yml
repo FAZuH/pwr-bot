@@ -14,6 +14,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   run:
     name: Run Rust Tests
@@ -43,16 +46,14 @@ jobs:
 
       - name: Install dependencies
         if: ${{ inputs.apt-deps != '' }}
-        run: sudo apt-get update && sudo apt-get install -y ${{ inputs.apt-deps }}
+        env:
+          APT_DEPS: ${{ inputs.apt-deps }}
+        run: |
+          IFS=' ' read -r -a APT_DEPS_ARR <<< "$APT_DEPS"
+          sudo apt-get update && sudo apt-get install -y "${APT_DEPS_ARR[@]}"
 
-      - name: Check Format
-        run: cargo +nightly fmt --all -- --check
-
-      - name: Lint with Clippy
-        run: cargo clippy --all-features --all-targets --no-deps -- -D warnings
-
-      - name: Run Tests
-        run: cargo test --workspace --all-features --no-fail-fast
+      - name: Run CI checks
+        run: ./dev.sh ci
 
       - name: Verify Package (dry-run)
         if: ${{ inputs.verify-publish }}

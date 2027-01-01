@@ -1,7 +1,7 @@
 name: CI
 
-# Called by the release workflow only. Pull requests run pull-request.yml
-# directly, so the same checks never run twice.
+# Called by the release workflow and ci-scheduled.yml. Pull requests do not
+# run CI, so the same checks never run twice.
 
 on:
   workflow_call:
