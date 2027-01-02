@@ -8,9 +8,13 @@ anything.
 The repository needs `.github/workflows/ci.yml` declaring `on: workflow_call`;
 the release runs it first, with a read-only token and no secrets. In Rust,
 Python and TypeScript projects the shipped `ci.yml` calls `pull-request.yml`,
-so that file declares `workflow_call` too. The shipped `ci-scheduled.yml`
-calls `ci.yml` every hour on `main` when there is a new commit; pushes and
-pull requests do not run CI. Run `./dev.sh ci` locally to match CI.
+so that file declares `workflow_call` too. There is no GitHub cron in any
+repository: the shipped `ci-scheduled.yml` is `workflow_dispatch` only, and a
+server-side checker dispatches it on new commits. A dispatch always runs full
+CI; pushes and pull requests do not run CI. When that dispatch fails on the
+default branch, the failure notice posts to Discord. Where the module's
+`dev.sh` defines `cmd_ci` (Rust, Python, TypeScript and rust-site), run
+`./dev.sh ci` locally to match CI.
 
 ## Order
 

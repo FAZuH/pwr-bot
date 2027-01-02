@@ -1,69 +1,25 @@
 name: Scheduled CI
 
 on:
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  actions: read
+permissions: {}
 
 concurrency:
   group: scheduled-ci-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  check:
-    name: Check for New Commits
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      run: ${{ steps.check.outputs.run }}
-    steps:
-      - name: Check for new commits
-        id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          REF: ${{ github.ref_name }}
-          EVENT: ${{ github.event_name }}
-          # For schedule events github.sha is the default branch head.
-          SHA: ${{ github.sha }}
-          # Test seam: local act runs (ACT=true) can pin the last checked SHA.
-          LAST_SHA_OVERRIDE: ${{ vars.CI_SCHEDULED_LAST_SHA }}
-        run: |
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "workflow_dispatch: running CI"
-            exit 0
-          fi
-          if [ "${ACT:-}" = "true" ] && [ -n "$LAST_SHA_OVERRIDE" ]; then
-            last="$LAST_SHA_OVERRIDE"
-            echo "::warning::CI_SCHEDULED_LAST_SHA override is active: treating $last as the last checked commit"
-          else
-            last=$(gh api -X GET "repos/$REPO/actions/workflows/ci-scheduled.yml/runs" -f branch="$REF" -f status=completed -f per_page=20 --jq '.workflow_runs | map(select(.conclusion == "success" or .conclusion == "failure")) | .[0].head_sha // ""')
-          fi
-          if [ "$SHA" = "$last" ]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "$REF at $SHA was already checked"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "$REF at $SHA has a new commit"
-          fi
-
   checks:
     name: Run CI
-    needs: check
-    if: ${{ needs.check.outputs.run == 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
 
   notify:
     name: Notify Failure
-    needs: [check, checks]
-    if: ${{ failure() && needs.check.outputs.run != 'false' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    needs: checks
+    if: ${{ failure() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
